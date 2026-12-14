@@ -17,17 +17,19 @@ import zxingcpp
 from PIL import Image, ImageOps
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup,
                       ReplyKeyboardRemove, Update)
+from telegram.error import ChatMigrated
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("predtorg")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # не писать в логи URL с токеном бота
 
 # ---------- настройки из переменных окружения ----------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SHEETS_URL = os.environ["SHEETS_URL"]          # ссылка веб-приложения Apps Script (.../exec)
 SHEETS_SECRET = os.environ["SHEETS_SECRET"]    # тот же пароль, что в SECRET внутри Apps Script
-ARCHIVE_CHAT_ID = os.environ.get("ARCHIVE_CHAT_ID")            # чат/канал для фото (необязательно)
+ARCHIVE_CHAT_ID = (os.environ.get("ARCHIVE_CHAT_ID") or "").strip().replace(" ", "")            # чат/канал для фото (необязательно)
 ALLOWED_USERS = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
 
@@ -72,6 +74,15 @@ def append_request(d: dict) -> str:
     row = [d["created"], d["date"], d["store"], d["defect"], d["imei"],
            d.get("photo_link", ""), d["author"], str(d["user_id"]), "Новая", d["file_id"]]
     return gs_call({"action": "append", "row": row})["id"]
+
+
+def lookup_imei(imei: str) -> dict:
+    """Модель и грейд по IMEI из листа «Отгрузка» (через Apps Script)."""
+    try:
+        return gs_call({"action": "lookup", "imei": imei})
+    except Exception:
+        log.exception("lookup failed")
+        return {}
 
 
 def set_photo_link(req_id: str, link: str):
@@ -256,8 +267,13 @@ async def imei_manual(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def show_summary(message, context):
     r = context.user_data["req"]
+    info = await asyncio.to_thread(lookup_imei, r["imei"])
+    if info.get("model"):
+        found = f"\n📦 {info['model']}" + (f" · грейд {info['grade']}" if info.get("grade") else "")
+    else:
+        found = "\n❓ IMEI не найден в отгрузке — проверьте номер"
     text = (f"Проверьте заявку:\n\n📅 Дата: {r['date']}\n🏬 Магазин: {r['store']}\n"
-            f"⚠️ Дефект: {r['defect']}\n📱 IMEI: {r['imei']}")
+            f"⚠️ Дефект: {r['defect']}\n📱 IMEI: {r['imei']}{found}")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Отправить", callback_data="c:ok"),
          InlineKeyboardButton("✏️ Изменить IMEI", callback_data="c:imei")],
@@ -296,22 +312,36 @@ async def confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return CONFIRM
 
     # фото в архивный чат + ссылка в таблицу
-    if ARCHIVE_CHAT_ID:
+    global ARCHIVE_CHAT_ID
+    archive_note = ""
+    if not ARCHIVE_CHAT_ID:
+        archive_note = "\n\n⚠️ Фото не отправлено: в Railway не задана переменная ARCHIVE_CHAT_ID."
+    else:
         try:
             caption = (f"{req_id} · {r['date']} · {r['store']}\n"
                        f"IMEI {r['imei']}\n{r['defect']}\n{r['author']}")
             send = context.bot.send_photo if r["file_kind"] == "photo" else context.bot.send_document
-            sent = await send(ARCHIVE_CHAT_ID, r["file_id"], caption=caption)
+            try:
+                sent = await send(ARCHIVE_CHAT_ID, r["file_id"], caption=caption)
+            except ChatMigrated as e:
+                # группа стала супергруппой (часто после назначения админов) — ID сменился
+                log.warning("archive chat migrated to %s — обновите ARCHIVE_CHAT_ID", e.new_chat_id)
+                ARCHIVE_CHAT_ID = str(e.new_chat_id)
+                archive_note = (f"\n\nℹ️ ID группы изменился на {e.new_chat_id}. "
+                                f"Впишите его в ARCHIVE_CHAT_ID в Railway.")
+                sent = await send(ARCHIVE_CHAT_ID, r["file_id"], caption=caption)
             chat = str(ARCHIVE_CHAT_ID)
             link = (f"https://t.me/c/{chat[4:]}/{sent.message_id}" if chat.startswith("-100")
                     else f"https://t.me/{sent.chat.username}/{sent.message_id}" if sent.chat.username else "")
             if link:
                 await asyncio.to_thread(set_photo_link, req_id, link)
-        except Exception:
+        except Exception as e:
             log.exception("archive failed")
+            archive_note = (f"\n\n⚠️ Фото не отправлено в группу {ARCHIVE_CHAT_ID}: {e}\n"
+                            f"Проверьте, что бот добавлен в группу и может писать сообщения.")
 
     await q.edit_message_text(f"✅ Заявка {req_id} создана\n\n📅 {r['date']} · 🏬 {r['store']}\n"
-                              f"⚠️ {r['defect']}\n📱 {r['imei']}")
+                              f"⚠️ {r['defect']}\n📱 {r['imei']}" + archive_note)
     await q.message.reply_text("Можно создать следующую.", reply_markup=MAIN_KB)
     return ConversationHandler.END
 
